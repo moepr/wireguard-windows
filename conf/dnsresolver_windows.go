@@ -6,6 +6,7 @@
 package conf
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"net"
@@ -20,6 +21,15 @@ import (
 	"golang.org/x/sys/windows"
 	"golang.zx2c4.com/wireguard/windows/services"
 )
+
+// SRV/TXT 单次 DNS 查询超时。
+const dnsLookupTimeout = 30 * time.Second
+
+// 运行期重解析的最大尝试次数。定时器约每 30 秒会再触发，因此这里只做有限重试。
+const dnsLookupMaxTries = 2
+
+// 重试间隔。
+const dnsLookupRetryDelay = 2 * time.Second
 
 func resolveHostname(name string) (resolvedIPString string, err error) {
 	maxTries := 10
@@ -86,6 +96,10 @@ func resolveHostnameOnce(name string) (resolvedIPString string, err error) {
 	return
 }
 
+func isInvalidResolvedIP(host string) bool {
+	return host == "" || host == "0.0.0.0" || host == "::" || host == "[::]"
+}
+
 func (config *Config) ResolveEndpoints() error {
 	for i := range config.Peers {
 		if config.Peers[i].Endpoint.IsEmpty() {
@@ -95,121 +109,304 @@ func (config *Config) ResolveEndpoints() error {
 		configPort := config.Peers[i].Endpoint.Port
 		configHostName := config.Peers[i].Endpoint.Host
 		config.Peers[i].Endpoint.RawHost = configHostName
-		/* 解析srv */
+
+		// 启动阶段 SRV/TXT 只尝试 1 次，失败记为未解析，由定时器继续重试，避免 SCM 启动超时。
 		if configPort == 0 && (strings.Contains(configHostName, "._tcp.") || strings.Contains(configHostName, "._udp.")) {
-			config.Peers[i].Endpoint.Host, config.Peers[i].Endpoint.Port = resolveSrv(configHostName)
-			continue
-		} else if configPort == 0 && (strings.Contains(configHostName, ".txt.")) {
-			config.Peers[i].Endpoint.Host, config.Peers[i].Endpoint.Port = resolveTxt(configHostName)
+			host, port, ok := resolveSrvCtx(context.Background(), configHostName, 1)
+			if ok {
+				config.Peers[i].Endpoint.Host, config.Peers[i].Endpoint.Port = host, port
+			} else {
+				config.Peers[i].Endpoint.Host, config.Peers[i].Endpoint.Port = "0.0.0.0", 0
+			}
 			continue
 		}
-		var err error
-		config.Peers[i].Endpoint.Host, err = resolveHostname(configHostName)
+		if configPort == 0 && strings.Contains(configHostName, ".txt.") {
+			host, port, ok := resolveTxtCtx(context.Background(), configHostName, 1)
+			if ok {
+				config.Peers[i].Endpoint.Host, config.Peers[i].Endpoint.Port = host, port
+			} else {
+				config.Peers[i].Endpoint.Host, config.Peers[i].Endpoint.Port = "0.0.0.0", 0
+			}
+			continue
+		}
+
+		host, err := resolveHostname(configHostName)
 		if err != nil {
 			return err
 		}
+		config.Peers[i].Endpoint.Host = host
 	}
 	return nil
 }
 
+// ResolveSingleEndpoint 在无取消语义时重解析单个 peer。
 func (config *Config) ResolveSingleEndpoint(peerIndex int) error {
+	return config.ResolveSingleEndpointCtx(context.Background(), peerIndex)
+}
+
+// ResolveSingleEndpointCtx 重解析单个 peer。
+// 成功前不会改写已有 Host/Port；失败返回 error 并保留旧端点。
+func (config *Config) ResolveSingleEndpointCtx(ctx context.Context, peerIndex int) error {
 	if peerIndex < 0 || peerIndex >= len(config.Peers) {
 		return fmt.Errorf("invalid peer index %d", peerIndex)
 	}
-	peer := &config.Peers[peerIndex]
-	rawHost := peer.Endpoint.RawHost
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	rawHost := config.Peers[peerIndex].Endpoint.RawHost
 	if len(rawHost) == 0 {
 		return nil
 	}
-	if strings.Contains(rawHost, "._tcp.") || strings.Contains(rawHost, "._udp.") {
+
+	var (
+		host string
+		port uint16
+	)
+
+	switch {
+	case strings.Contains(rawHost, "._tcp.") || strings.Contains(rawHost, "._udp."):
 		log.Printf("重新解析SRV记录:%s", rawHost)
-		peer.Endpoint.Host, peer.Endpoint.Port = resolveSrv(rawHost)
-	} else if strings.Contains(rawHost, ".txt.") {
+		var ok bool
+		host, port, ok = resolveSrvCtx(ctx, rawHost, dnsLookupMaxTries)
+		if !ok {
+			return fmt.Errorf("resolve SRV failed: %s", rawHost)
+		}
+	case strings.Contains(rawHost, ".txt."):
 		log.Printf("重新解析TXT记录:%s", rawHost)
-		peer.Endpoint.Host, peer.Endpoint.Port = resolveTxt(rawHost)
-	} else {
+		var ok bool
+		host, port, ok = resolveTxtCtx(ctx, rawHost, dnsLookupMaxTries)
+		if !ok {
+			return fmt.Errorf("resolve TXT failed: %s", rawHost)
+		}
+	default:
 		log.Printf("重新解析域名:%s", rawHost)
-		host, err := resolveHostname(rawHost)
+		// 运行期只查一次，避免长时间阻塞；GetAddrInfoW 本身无法被 ctx 取消。
+		resolved, err := resolveHostnameOnce(rawHost)
 		if err != nil {
 			return err
 		}
-		peer.Endpoint.Host = host
+		if isInvalidResolvedIP(resolved) {
+			return fmt.Errorf("resolve hostname got invalid address: %s", resolved)
+		}
+		host = resolved
+		port = config.Peers[peerIndex].Endpoint.Port
 	}
+
+	if isInvalidResolvedIP(host) {
+		return fmt.Errorf("resolve got invalid address: %s", host)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	// 仅在成功且未取消时写回。
+	config.Peers[peerIndex].Endpoint.Host = host
+	config.Peers[peerIndex].Endpoint.Port = port
 	return nil
 }
 
-func resolveSrv(name string) (string, uint16) {
+func resolveSrvCtx(ctx context.Context, name string, maxTries int) (string, uint16, bool) {
+	if maxTries < 1 {
+		maxTries = 1
+	}
 	log.Printf("开始解析Srv地址:%s", name)
-	var resolvedHostName string
-	var resolvedIPString string
-	var resolvedPort uint16
-	// 指定要解析的 SRV 记录
+
 	hostSplit := strings.Split(name, ".")
-	splitIndex := len(hostSplit)
-	service := hostSplit[0][1:len(hostSplit[0])]
-	proto := hostSplit[1][1:len(hostSplit[1])]
-	hostArr := hostSplit[2:splitIndex]
-	var hostname string
-	for i := 0; i < len(hostArr); i++ {
-		hostname += hostArr[i] + "."
+	if len(hostSplit) < 3 || len(hostSplit[0]) < 2 || len(hostSplit[1]) < 2 {
+		log.Printf("解析Srv地址失败,域名格式无效:%s", name)
+		return "", 0, false
 	}
-	hostname = hostname[0 : len(hostname)-1]
+	if hostSplit[0][0] != '_' || hostSplit[1][0] != '_' {
+		log.Printf("解析Srv地址失败,缺少服务/协议前缀:_service._proto:%s", name)
+		return "", 0, false
+	}
+
+	service := hostSplit[0][1:]
+	proto := hostSplit[1][1:]
+	hostname := strings.TrimSuffix(strings.Join(hostSplit[2:], "."), ".")
+	if service == "" || proto == "" || hostname == "" {
+		log.Printf("解析Srv地址失败,域名分割结果无效:service=%q proto=%q hostname=%q", service, proto, hostname)
+		return "", 0, false
+	}
 	log.Printf("域名分割查询参数:service:%v proto:%v hostname:%v", service, proto, hostname)
-	_, srvs, err := net.LookupSRV(service, proto, hostname)
-	if err != nil {
-		log.Printf("解析Srv地址失败,Error:%v", err)
-		return "0.0.0.0", 0
+
+	resolver := &net.Resolver{}
+	for try := 0; try < maxTries; try++ {
+		if err := ctx.Err(); err != nil {
+			log.Printf("解析Srv地址取消:%v", err)
+			return "", 0, false
+		}
+		if try > 0 {
+			log.Printf("SRV解析重试第%d次:%s", try, name)
+			select {
+			case <-ctx.Done():
+				log.Printf("解析Srv地址取消:%v", ctx.Err())
+				return "", 0, false
+			case <-time.After(dnsLookupRetryDelay):
+			}
+		}
+
+		lookupCtx, cancel := context.WithTimeout(ctx, dnsLookupTimeout)
+		_, srvs, err := resolver.LookupSRV(lookupCtx, service, proto, hostname)
+		cancel()
+		if err != nil {
+			log.Printf("解析Srv地址失败,Error:%v", err)
+			continue
+		}
+		if len(srvs) == 0 {
+			log.Printf("解析Srv地址失败,无SRV记录")
+			continue
+		}
+
+		// LookupSRV 已按 Priority/Weight 排序，取第一条。
+		resolvedHostName := strings.TrimSuffix(srvs[0].Target, ".")
+		resolvedPort := srvs[0].Port
+		if resolvedHostName == "" || resolvedPort == 0 {
+			log.Printf("解析Srv地址失败,目标无效 host=%q port=%d", resolvedHostName, resolvedPort)
+			continue
+		}
+
+		ipCtx, cancelIP := context.WithTimeout(ctx, dnsLookupTimeout)
+		iprecords, err := resolver.LookupIP(ipCtx, "ip", resolvedHostName)
+		cancelIP()
+		if err != nil || len(iprecords) == 0 {
+			log.Printf("解析Srv目标主机IP失败,host:%s err:%v", resolvedHostName, err)
+			continue
+		}
+
+		var resolvedIPString string
+		for _, ipbyte := range iprecords {
+			if v4 := ipbyte.To4(); v4 != nil {
+				resolvedIPString = v4.String()
+				break
+			}
+			if resolvedIPString == "" {
+				resolvedIPString = ipbyte.String()
+			}
+		}
+		if isInvalidResolvedIP(resolvedIPString) {
+			log.Printf("解析Srv地址结果无效:%s", resolvedIPString)
+			continue
+		}
+
+		log.Printf("解析Srv地址结果:%s %d", resolvedIPString, resolvedPort)
+		return resolvedIPString, resolvedPort, true
 	}
-	// 输出解析结果
-	for _, srv := range srvs {
-		resolvedHostName = srv.Target
-		resolvedPort = srv.Port
-	}
-	iprecords, _ := net.LookupIP(resolvedHostName)
-	for _, ipbyte := range iprecords {
-		resolvedIPString = ipbyte.To16().String()
-	}
-	log.Printf("解析Srv地址结果:%s %d", resolvedIPString, resolvedPort)
-	return resolvedIPString, resolvedPort
+
+	log.Printf("解析Srv地址最终失败(已尝试%d次):%s", maxTries, name)
+	return "", 0, false
 }
 
-func resolveTxt(name string) (string, uint16) {
+func resolveTxtCtx(ctx context.Context, name string, maxTries int) (string, uint16, bool) {
+	if maxTries < 1 {
+		maxTries = 1
+	}
 	log.Printf("开始解析TXT记录:%s", name)
-	// 域名以 *. 开头时，将 * 替换为当前时间戳
-	if strings.HasPrefix(name, "*.") {
-		name = fmt.Sprintf("%d.%s", time.Now().Unix(), name[2:])
-		log.Printf("替换后域名:%s", name)
+
+	baseName := name
+	lookupName := name
+	if strings.HasPrefix(lookupName, "*.") {
+		lookupName = fmt.Sprintf("%d.%s", time.Now().Unix(), lookupName[2:])
+		log.Printf("替换后域名:%s", lookupName)
 	}
-	records, err := net.LookupTXT(name)
-	if err != nil {
-		log.Printf("解析TXT记录失败,Error:%v", err)
-		return "0.0.0.0", 0
-	}
-	log.Printf("TXT记录原始内容:%v", records)
-	for _, record := range records {
-		record = strings.TrimSpace(record)
-		// 格式: "ip:端口"
-		parts := strings.Split(record, ":")
-		if len(parts) != 2 {
-			log.Printf("TXT记录格式无效(期望 ip:port):%s", record)
-			continue
+
+	resolver := &net.Resolver{}
+	for try := 0; try < maxTries; try++ {
+		if err := ctx.Err(); err != nil {
+			log.Printf("解析TXT记录取消:%v", err)
+			return "", 0, false
 		}
-		ip := parts[0]
-		port, err := strconv.ParseUint(parts[1], 10, 16)
+		if try > 0 {
+			log.Printf("TXT解析重试第%d次:%s", try, lookupName)
+			if strings.HasPrefix(baseName, "*.") {
+				lookupName = fmt.Sprintf("%d.%s", time.Now().Unix(), baseName[2:])
+				log.Printf("重试替换后域名:%s", lookupName)
+			}
+			select {
+			case <-ctx.Done():
+				log.Printf("解析TXT记录取消:%v", ctx.Err())
+				return "", 0, false
+			case <-time.After(dnsLookupRetryDelay):
+			}
+		}
+
+		lookupCtx, cancel := context.WithTimeout(ctx, dnsLookupTimeout)
+		records, err := resolver.LookupTXT(lookupCtx, lookupName)
+		cancel()
 		if err != nil {
-			log.Printf("TXT记录端口解析失败:%s", parts[1])
+			log.Printf("解析TXT记录失败,Error:%v", err)
 			continue
 		}
-		log.Printf("解析TXT记录结果:%s %d", ip, port)
-		return ip, uint16(port)
+		log.Printf("TXT记录原始内容:%v", records)
+
+		for _, record := range records {
+			record = strings.TrimSpace(record)
+			record = strings.Trim(record, "\"")
+			host, portStr, ok := splitHostPort(record)
+			if !ok {
+				log.Printf("TXT记录格式无效(期望 ip:port):%s", record)
+				continue
+			}
+			port, err := strconv.ParseUint(portStr, 10, 16)
+			if err != nil || port == 0 {
+				log.Printf("TXT记录端口无效:%s", portStr)
+				continue
+			}
+			if isInvalidResolvedIP(host) {
+				log.Printf("TXT记录IP无效:%s", host)
+				continue
+			}
+			if _, err := netip.ParseAddr(host); err != nil {
+				log.Printf("TXT记录IP格式无效:%s", host)
+				continue
+			}
+			log.Printf("解析TXT记录结果:%s %d", host, port)
+			return host, uint16(port), true
+		}
+		log.Printf("TXT记录没有有效数据:%s", lookupName)
 	}
-	log.Printf("TXT记录没有有效数据:%s", name)
-	return "0.0.0.0", 0
+
+	log.Printf("解析TXT记录最终失败(已尝试%d次):%s", maxTries, name)
+	return "", 0, false
+}
+
+// splitHostPort 解析 host:port，兼容 IPv6（含方括号或裸写）。
+func splitHostPort(s string) (host, port string, ok bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", "", false
+	}
+	// [ipv6]:port
+	if strings.HasPrefix(s, "[") {
+		end := strings.IndexByte(s, ']')
+		if end < 0 || end+1 >= len(s) || s[end+1] != ':' {
+			return "", "", false
+		}
+		host = s[1:end]
+		port = s[end+2:]
+		if host == "" || port == "" {
+			return "", "", false
+		}
+		return host, port, true
+	}
+	// 从右侧找最后一个冒号，兼容 IPv4:port 与裸 IPv6:port。
+	idx := strings.LastIndexByte(s, ':')
+	if idx <= 0 || idx == len(s)-1 {
+		return "", "", false
+	}
+	host = s[:idx]
+	port = s[idx+1:]
+	for _, c := range port {
+		if c < '0' || c > '9' {
+			return "", "", false
+		}
+	}
+	return host, port, true
 }
 
 // 16进制字符串转int
 func stringTohex(hexString string) int64 {
-	// 将HEX字符串转换为16进制值
 	hexValue, err := strconv.ParseInt(hexString, 16, 64)
 	if err != nil {
 		fmt.Println("转换错误:", err)

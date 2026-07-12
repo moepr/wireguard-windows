@@ -7,10 +7,12 @@ package tunnel
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"log"
 	"os"
 	"runtime"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/windows"
@@ -30,6 +32,9 @@ type tunnelService struct {
 
 const handshakeTimeout = 5 * time.Minute
 
+// 退出时等待后台 DNS 结束的最长时间（单次查询 30s + 重试间隔，留余量）。
+const resolveShutdownWait = 70 * time.Second
+
 func (service *tunnelService) Execute(args []string, r <-chan svc.ChangeRequest, changes chan<- svc.Status) (svcSpecificEC bool, exitCode uint32) {
 	serviceState := svc.StartPending
 	changes <- svc.Status{State: serviceState}
@@ -41,6 +46,13 @@ func (service *tunnelService) Execute(args []string, r <-chan svc.ChangeRequest,
 	var err error
 	serviceError := services.ErrorSuccess
 
+	// 后台重解析生命周期。注意 Go defer 是 LIFO：
+	// 必须保证“取消并等待后台”在“关闭 adapter”之前执行。
+	var resolveWG sync.WaitGroup
+	var resolveBusy bool
+	var resolveMu sync.Mutex
+	resolveCtx, resolveCancel := context.WithCancel(context.Background())
+
 	defer func() {
 		svcSpecificEC, exitCode = services.DetermineErrorCode(err, serviceError)
 		logErr := services.CombineErrors(err, serviceError)
@@ -49,6 +61,19 @@ func (service *tunnelService) Execute(args []string, r <-chan svc.ChangeRequest,
 		}
 		serviceState = svc.StopPending
 		changes <- svc.Status{State: serviceState}
+
+		// 1) 先取消后台 DNS，并等待其结束，再关 adapter，避免 use-after-close。
+		resolveCancel()
+		done := make(chan struct{})
+		go func() {
+			resolveWG.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(resolveShutdownWait):
+			log.Println("Timed out waiting for endpoint re-resolve goroutine to finish")
+		}
 
 		stopIt := make(chan bool, 1)
 		go func() {
@@ -223,9 +248,13 @@ func (service *tunnelService) Execute(args []string, r <-chan svc.ChangeRequest,
 
 	changes <- svc.Status{State: serviceState, Accepts: svc.AcceptStop | svc.AcceptShutdown}
 
-	var started bool
+	var (
+		started      bool
+		serviceStart time.Time
+	)
 	handshakeCheck := time.NewTicker(30 * time.Second)
 	defer handshakeCheck.Stop()
+
 	for {
 		select {
 		case c := <-r:
@@ -243,6 +272,8 @@ func (service *tunnelService) Execute(args []string, r <-chan svc.ChangeRequest,
 				changes <- svc.Status{State: serviceState, Accepts: svc.AcceptStop | svc.AcceptShutdown}
 				log.Println("Startup complete")
 				started = true
+				// 从未握手超时从“接口就绪”开始算，避免启动耗时误触发重解析。
+				serviceStart = time.Now()
 			}
 		case e := <-watcher.errors:
 			serviceError, err = e.serviceError, e.err
@@ -251,19 +282,45 @@ func (service *tunnelService) Execute(args []string, r <-chan svc.ChangeRequest,
 			if !started {
 				continue
 			}
-			err = checkAndReResolve(adapter, config)
-			if err != nil {
-				log.Printf("Re-resolve error: %v", err)
+			resolveMu.Lock()
+			busy := resolveBusy
+			if !busy {
+				resolveBusy = true
 			}
+			resolveMu.Unlock()
+			if busy {
+				continue
+			}
+			// DNS 可能较久，放到后台，避免阻塞服务控制响应。
+			resolveWG.Add(1)
+			go func() {
+				defer resolveWG.Done()
+				defer func() {
+					resolveMu.Lock()
+					resolveBusy = false
+					resolveMu.Unlock()
+				}()
+				if reErr := checkAndReResolve(resolveCtx, adapter, config, serviceStart); reErr != nil {
+					// context 取消属于正常退出，不打错误日志。
+					if resolveCtx.Err() == nil {
+						log.Printf("Re-resolve error: %v", reErr)
+					}
+				}
+			}()
 		}
 	}
 }
 
-func checkAndReResolve(adapter *driver.Adapter, config *conf.Config) error {
+func checkAndReResolve(ctx context.Context, adapter *driver.Adapter, config *conf.Config, serviceStart time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	timeout := handshakeTimeout
 	if config.Interface.HandshakeTimeout > 0 {
 		timeout = time.Duration(config.Interface.HandshakeTimeout) * time.Second
 	}
+
 	driverIface, err := adapter.Configuration()
 	if err != nil {
 		return fmt.Errorf("get driver config: %w", err)
@@ -271,33 +328,85 @@ func checkAndReResolve(adapter *driver.Adapter, config *conf.Config) error {
 	if driverIface == nil {
 		return nil
 	}
+
+	// 按公钥匹配驱动 peer 与配置 peer，避免顺序不一致。
+	peerIndexByKey := make(map[[32]byte]int, len(config.Peers))
+	for i := range config.Peers {
+		peerIndexByKey[config.Peers[i].PublicKey] = i
+	}
+
 	now := time.Now()
-	peer := driverIface.FirstPeer()
-	for i := 0; peer != nil; peer = peer.NextPeer() {
-		if i >= len(config.Peers) {
-			break
+	for peer := driverIface.FirstPeer(); peer != nil; peer = peer.NextPeer() {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
+
+		i, ok := peerIndexByKey[peer.PublicKey]
+		if !ok {
+			continue
+		}
+		if !config.Peers[i].Endpoint.NeedResolve() {
+			continue
+		}
+
 		// LastHandshake is Windows FILETIME (100ns intervals since 1601-01-01 UTC)
 		var handshakeTime time.Time
 		if peer.LastHandshake != 0 {
 			handshakeTime = time.Unix(0, int64(peer.LastHandshake-116444736000000000)*100)
 		}
-		if !handshakeTime.IsZero() && now.Sub(handshakeTime) > timeout && config.Peers[i].Endpoint.NeedResolve() {
-			log.Printf("Peer[%d] last handshake %v ago, exceeding 5min, re-resolving", i, now.Sub(handshakeTime).Round(time.Second))
-			if err := config.ResolveSingleEndpoint(i); err != nil {
-				log.Printf("Peer[%d] re-resolve failed: %v", i, err)
-			} else {
-				updateIface, updateSize := config.ToPeerEndpointUpdate(i)
-				if updateIface != nil {
-					if err = adapter.SetConfiguration(updateIface, updateSize); err != nil {
-						log.Printf("Peer[%d] update endpoint failed: %v", i, err)
-					} else {
-						log.Printf("Peer[%d] endpoint updated to %s:%d", i, config.Peers[i].Endpoint.Host, config.Peers[i].Endpoint.Port)
-					}
-				}
+
+		// 触发重解析:
+		// 1) 端点是 0.0.0.0/空（解析失败）——立即重试，不等握手超时
+		// 2) 曾握手但已超时
+		// 3) 从未握手且接口就绪后已超过超时（端点 IP 可能已失效）
+		endpointUnresolved := config.Peers[i].Endpoint.IsUnresolved()
+		var handshakeStale bool
+		if handshakeTime.IsZero() {
+			if !serviceStart.IsZero() {
+				handshakeStale = now.Sub(serviceStart) > timeout
 			}
+		} else {
+			handshakeStale = now.Sub(handshakeTime) > timeout
 		}
-		i++
+		if !endpointUnresolved && !handshakeStale {
+			continue
+		}
+
+		if endpointUnresolved {
+			log.Printf("Peer[%d] endpoint is unresolved (%s), re-resolving", i, config.Peers[i].Endpoint.Host)
+		} else if handshakeTime.IsZero() {
+			log.Printf("Peer[%d] no handshake since start (%v), re-resolving", i, now.Sub(serviceStart).Round(time.Second))
+		} else {
+			log.Printf("Peer[%d] last handshake %v ago, exceeding timeout, re-resolving", i, now.Sub(handshakeTime).Round(time.Second))
+		}
+
+		oldHost, oldPort := config.Peers[i].Endpoint.Host, config.Peers[i].Endpoint.Port
+		// 解析失败时不会覆盖旧端点。
+		if reErr := config.ResolveSingleEndpointCtx(ctx, i); reErr != nil {
+			log.Printf("Peer[%d] re-resolve failed (keep old %s:%d): %v", i, oldHost, oldPort, reErr)
+			continue
+		}
+		// DNS 返回后若服务已停止，不再写驱动。
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if config.Peers[i].Endpoint.IsUnresolved() {
+			log.Printf("Peer[%d] re-resolve still unresolved, restoring %s:%d", i, oldHost, oldPort)
+			config.Peers[i].Endpoint.Host, config.Peers[i].Endpoint.Port = oldHost, oldPort
+			continue
+		}
+
+		updateIface, updateSize := config.ToPeerEndpointUpdate(i)
+		if updateIface == nil {
+			continue
+		}
+		if setErr := adapter.SetConfiguration(updateIface, updateSize); setErr != nil {
+			log.Printf("Peer[%d] update endpoint failed: %v", i, setErr)
+		} else if config.Peers[i].Endpoint.Host == oldHost && config.Peers[i].Endpoint.Port == oldPort {
+			log.Printf("Peer[%d] endpoint re-applied %s:%d", i, oldHost, oldPort)
+		} else {
+			log.Printf("Peer[%d] endpoint updated %s:%d -> %s:%d", i, oldHost, oldPort, config.Peers[i].Endpoint.Host, config.Peers[i].Endpoint.Port)
+		}
 	}
 	return nil
 }

@@ -107,6 +107,11 @@ func (e *Endpoint) IsEmpty() bool {
 	return len(e.Host) == 0
 }
 
+// IsUnresolved 表示端点解析失败或无效（空/0.0.0.0/::），不应写入驱动
+func (e *Endpoint) IsUnresolved() bool {
+	return e.Host == "" || e.Host == "0.0.0.0" || e.Host == "::" || e.Host == "[::]"
+}
+
 func (e *Endpoint) NeedResolve() bool {
 	return len(e.RawHost) > 0
 }

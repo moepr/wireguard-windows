@@ -113,9 +113,10 @@ func (config *Config) ToDriverConfiguration() (*driver.Interface, uint32) {
 			flags |= driver.PeerHasPresharedKey
 		}
 		var endpoint winipcfg.RawSockaddrInet
-		if !config.Peers[i].Endpoint.IsEmpty() {
+		if !config.Peers[i].Endpoint.IsEmpty() && !config.Peers[i].Endpoint.IsUnresolved() {
 			addr, err := netip.ParseAddr(config.Peers[i].Endpoint.Host)
-			if err == nil {
+			// 跳过未指定地址，避免把 0.0.0.0/:: 写进驱动
+			if err == nil && !addr.IsUnspecified() {
 				flags |= driver.PeerHasEndpoint
 				endpoint.SetAddrPort(netip.AddrPortFrom(addr, config.Peers[i].Endpoint.Port))
 			}
@@ -150,14 +151,15 @@ func (config *Config) ToPeerEndpointUpdate(peerIndex int) (*driver.Interface, ui
 	}
 	peer := config.Peers[peerIndex]
 	var p driver.Peer
-	p.Flags = driver.PeerUpdateOnly | driver.PeerHasPublicKey | driver.PeerHasEndpoint
+	p.Flags = driver.PeerUpdateOnly | driver.PeerHasPublicKey
 	p.PublicKey = peer.PublicKey
-	if !peer.Endpoint.IsEmpty() {
+	if !peer.Endpoint.IsEmpty() && !peer.Endpoint.IsUnresolved() {
 		addr, err := netip.ParseAddr(peer.Endpoint.Host)
-		if err == nil {
+		if err == nil && !addr.IsUnspecified() {
 			var endpoint winipcfg.RawSockaddrInet
 			endpoint.SetAddrPort(netip.AddrPortFrom(addr, peer.Endpoint.Port))
 			p.Endpoint = endpoint
+			p.Flags |= driver.PeerHasEndpoint
 		}
 	}
 	preallocation := unsafe.Sizeof(driver.Interface{}) + unsafe.Sizeof(driver.Peer{})
