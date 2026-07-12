@@ -259,16 +259,16 @@ func FromWgQuick(s, name string) (*Config, error) {
 					return nil, err
 				}
 				conf.Interface.TableOff = tableOff
-		case "handshaketimeout":
-			t, err := strconv.Atoi(val)
-			if err != nil {
-				return nil, &ParseError{l18n.Sprintf("Invalid handshake timeout"), val}
-			}
-			if t < 0 {
-				return nil, &ParseError{l18n.Sprintf("Handshake timeout must not be negative"), val}
-			}
-			conf.Interface.HandshakeTimeout = t
-		default:
+			case "handshaketimeout":
+				t, err := strconv.Atoi(val)
+				if err != nil {
+					return nil, &ParseError{l18n.Sprintf("Invalid handshake timeout"), val}
+				}
+				if t < 0 {
+					return nil, &ParseError{l18n.Sprintf("Handshake timeout must not be negative"), val}
+				}
+				conf.Interface.HandshakeTimeout = t
+			default:
 				return nil, &ParseError{l18n.Sprintf("Invalid key for [Interface] section"), key}
 			}
 		} else if parserState == inPeerSection {
@@ -349,16 +349,16 @@ func FromDriverConfiguration(interfaze *driver.Interface, existingConfig *Config
 	conf := Config{
 		Name: existingConfig.Name,
 		Interface: Interface{
-			Addresses: existingConfig.Interface.Addresses,
-			DNS:       existingConfig.Interface.DNS,
-			DNSSearch: existingConfig.Interface.DNSSearch,
-			MTU:       existingConfig.Interface.MTU,
-			PreUp:     existingConfig.Interface.PreUp,
-			PostUp:    existingConfig.Interface.PostUp,
-			PreDown:   existingConfig.Interface.PreDown,
-			PostDown:  existingConfig.Interface.PostDown,
-			TableOff:  existingConfig.Interface.TableOff,
-		HandshakeTimeout: existingConfig.Interface.HandshakeTimeout,
+			Addresses:        existingConfig.Interface.Addresses,
+			DNS:              existingConfig.Interface.DNS,
+			DNSSearch:        existingConfig.Interface.DNSSearch,
+			MTU:              existingConfig.Interface.MTU,
+			PreUp:            existingConfig.Interface.PreUp,
+			PostUp:           existingConfig.Interface.PostUp,
+			PreDown:          existingConfig.Interface.PreDown,
+			PostDown:         existingConfig.Interface.PostDown,
+			TableOff:         existingConfig.Interface.TableOff,
+			HandshakeTimeout: existingConfig.Interface.HandshakeTimeout,
 		},
 	}
 	if interfaze.Flags&driver.InterfaceHasPrivateKey != 0 {

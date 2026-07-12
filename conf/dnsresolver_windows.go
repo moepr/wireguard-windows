@@ -144,25 +144,15 @@ func (config *Config) ResolveSingleEndpoint(peerIndex int) error {
 	return config.ResolveSingleEndpointCtx(context.Background(), peerIndex)
 }
 
-// ResolveSingleEndpointCtx 重解析单个 peer。
-// 成功前不会改写已有 Host/Port；失败返回 error 并保留旧端点。
-func (config *Config) ResolveSingleEndpointCtx(ctx context.Context, peerIndex int) error {
-	if peerIndex < 0 || peerIndex >= len(config.Peers) {
-		return fmt.Errorf("invalid peer index %d", peerIndex)
+// ResolveEndpointFromRaw 按 RawHost 解析端点，不修改任何配置。
+// currentPort 仅用于普通域名（SRV/TXT 自带端口）。
+func ResolveEndpointFromRaw(ctx context.Context, rawHost string, currentPort uint16) (host string, port uint16, err error) {
+	if err = ctx.Err(); err != nil {
+		return "", 0, err
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-
-	rawHost := config.Peers[peerIndex].Endpoint.RawHost
 	if len(rawHost) == 0 {
-		return nil
+		return "", 0, nil
 	}
-
-	var (
-		host string
-		port uint16
-	)
 
 	switch {
 	case strings.Contains(rawHost, "._tcp.") || strings.Contains(rawHost, "._udp."):
@@ -170,36 +160,54 @@ func (config *Config) ResolveSingleEndpointCtx(ctx context.Context, peerIndex in
 		var ok bool
 		host, port, ok = resolveSrvCtx(ctx, rawHost, dnsLookupMaxTries)
 		if !ok {
-			return fmt.Errorf("resolve SRV failed: %s", rawHost)
+			return "", 0, fmt.Errorf("resolve SRV failed: %s", rawHost)
 		}
 	case strings.Contains(rawHost, ".txt."):
 		log.Printf("重新解析TXT记录:%s", rawHost)
 		var ok bool
 		host, port, ok = resolveTxtCtx(ctx, rawHost, dnsLookupMaxTries)
 		if !ok {
-			return fmt.Errorf("resolve TXT failed: %s", rawHost)
+			return "", 0, fmt.Errorf("resolve TXT failed: %s", rawHost)
 		}
 	default:
 		log.Printf("重新解析域名:%s", rawHost)
 		// 运行期只查一次，避免长时间阻塞；GetAddrInfoW 本身无法被 ctx 取消。
-		resolved, err := resolveHostnameOnce(rawHost)
+		var resolved string
+		resolved, err = resolveHostnameOnce(rawHost)
 		if err != nil {
-			return err
+			return "", 0, err
 		}
 		if isInvalidResolvedIP(resolved) {
-			return fmt.Errorf("resolve hostname got invalid address: %s", resolved)
+			return "", 0, fmt.Errorf("resolve hostname got invalid address: %s", resolved)
 		}
 		host = resolved
-		port = config.Peers[peerIndex].Endpoint.Port
+		port = currentPort
 	}
 
 	if isInvalidResolvedIP(host) {
-		return fmt.Errorf("resolve got invalid address: %s", host)
+		return "", 0, fmt.Errorf("resolve got invalid address: %s", host)
 	}
-	if err := ctx.Err(); err != nil {
+	if err = ctx.Err(); err != nil {
+		return "", 0, err
+	}
+	return host, port, nil
+}
+
+// ResolveSingleEndpointCtx 重解析单个 peer。
+// 成功前不会改写已有 Host/Port；失败返回 error 并保留旧端点。
+func (config *Config) ResolveSingleEndpointCtx(ctx context.Context, peerIndex int) error {
+	if peerIndex < 0 || peerIndex >= len(config.Peers) {
+		return fmt.Errorf("invalid peer index %d", peerIndex)
+	}
+	rawHost := config.Peers[peerIndex].Endpoint.RawHost
+	currentPort := config.Peers[peerIndex].Endpoint.Port
+	host, port, err := ResolveEndpointFromRaw(ctx, rawHost, currentPort)
+	if err != nil {
 		return err
 	}
-
+	if len(rawHost) == 0 {
+		return nil
+	}
 	// 仅在成功且未取消时写回。
 	config.Peers[peerIndex].Endpoint.Host = host
 	config.Peers[peerIndex].Endpoint.Port = port

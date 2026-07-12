@@ -112,8 +112,21 @@ func (e *Endpoint) IsUnresolved() bool {
 	return e.Host == "" || e.Host == "0.0.0.0" || e.Host == "::" || e.Host == "[::]"
 }
 
+// NeedResolve 表示运行期是否需要按 RawHost 重新解析端点。
+// 纯 IP 端点不需要；域名 / SRV / TXT 需要。
 func (e *Endpoint) NeedResolve() bool {
-	return len(e.RawHost) > 0
+	if len(e.RawHost) == 0 {
+		return false
+	}
+	host := e.RawHost
+	if strings.Contains(host, "._tcp.") || strings.Contains(host, "._udp.") || strings.Contains(host, ".txt.") {
+		return true
+	}
+	// 裸 IP（含方括号 IPv6）无需 DNS。
+	if _, err := netip.ParseAddr(strings.Trim(host, "[]")); err == nil {
+		return false
+	}
+	return true
 }
 
 func (k *Key) String() string {

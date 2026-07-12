@@ -34,9 +34,10 @@ type interfaceWatcher struct {
 	errors  chan interfaceWatcherError
 	started chan winipcfg.AddressFamily
 
-	conf    *conf.Config
-	adapter *driver.Adapter
-	luid    winipcfg.LUID
+	conf     *conf.Config
+	configMu *sync.Mutex // 与隧道服务共享，保护 conf.Peers 端点字段
+	adapter  *driver.Adapter
+	luid     winipcfg.LUID
 
 	setupMutex              sync.Mutex
 	interfaceChangeCallback winipcfg.ChangeCallback
@@ -115,7 +116,15 @@ func watchInterface() (*interfaceWatcher, error) {
 
 		if state, err := iw.adapter.AdapterState(); err == nil && state == driver.AdapterStateDown {
 			log.Println("Reinitializing adapter configuration")
-			err = iw.adapter.SetConfiguration(iw.conf.ToDriverConfiguration())
+			// 与后台重解析共享 configMu，避免读到半更新的端点。
+			if iw.configMu != nil {
+				iw.configMu.Lock()
+			}
+			cfg, cfgSize := iw.conf.ToDriverConfiguration()
+			if iw.configMu != nil {
+				iw.configMu.Unlock()
+			}
+			err = iw.adapter.SetConfiguration(cfg, cfgSize)
 			if err != nil {
 				log.Println(fmt.Errorf("%v: %w", services.ErrorDeviceSetConfig, err))
 			}
@@ -131,12 +140,12 @@ func watchInterface() (*interfaceWatcher, error) {
 	return iw, nil
 }
 
-func (iw *interfaceWatcher) Configure(adapter *driver.Adapter, conf *conf.Config, luid winipcfg.LUID) {
+func (iw *interfaceWatcher) Configure(adapter *driver.Adapter, conf *conf.Config, luid winipcfg.LUID, configMu *sync.Mutex) {
 	iw.setupMutex.Lock()
 	defer iw.setupMutex.Unlock()
 	iw.watchdog.Reset(time.Minute)
 
-	iw.adapter, iw.conf, iw.luid = adapter, conf, luid
+	iw.adapter, iw.conf, iw.configMu, iw.luid = adapter, conf, configMu, luid
 	for _, event := range iw.storedEvents {
 		if event.luid == luid {
 			iw.setup(event.family)

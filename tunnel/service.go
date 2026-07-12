@@ -51,6 +51,9 @@ func (service *tunnelService) Execute(args []string, r <-chan svc.ChangeRequest,
 	var resolveWG sync.WaitGroup
 	var resolveBusy bool
 	var resolveMu sync.Mutex
+	// 保护 config.Peers[].Endpoint 的读写，以及据此生成的驱动配置。
+	// 后台重解析 与 interfaceWatcher 重初始化会并发访问。
+	var configMu sync.Mutex
 	resolveCtx, resolveCancel := context.WithCancel(context.Background())
 
 	defer func() {
@@ -238,7 +241,7 @@ func (service *tunnelService) Execute(args []string, r <-chan svc.ChangeRequest,
 		serviceError = services.ErrorDeviceBringUp
 		return
 	}
-	watcher.Configure(adapter, config, luid)
+	watcher.Configure(adapter, config, luid, &configMu)
 
 	err = runScriptCommand(config.Interface.PostUp, config.Name)
 	if err != nil {
@@ -268,12 +271,13 @@ func (service *tunnelService) Execute(args []string, r <-chan svc.ChangeRequest,
 			}
 		case <-watcher.started:
 			if !started {
+				// 从未握手超时从“接口就绪”开始算；先写 serviceStart 再置 started，
+				// 避免后台 goroutine 读到 started=true 但 serviceStart 仍为零值。
+				serviceStart = time.Now()
+				started = true
 				serviceState = svc.Running
 				changes <- svc.Status{State: serviceState, Accepts: svc.AcceptStop | svc.AcceptShutdown}
 				log.Println("Startup complete")
-				started = true
-				// 从未握手超时从“接口就绪”开始算，避免启动耗时误触发重解析。
-				serviceStart = time.Now()
 			}
 		case e := <-watcher.errors:
 			serviceError, err = e.serviceError, e.err
@@ -300,7 +304,7 @@ func (service *tunnelService) Execute(args []string, r <-chan svc.ChangeRequest,
 					resolveBusy = false
 					resolveMu.Unlock()
 				}()
-				if reErr := checkAndReResolve(resolveCtx, adapter, config, serviceStart); reErr != nil {
+				if reErr := checkAndReResolve(resolveCtx, adapter, config, &configMu, serviceStart); reErr != nil {
 					// context 取消属于正常退出，不打错误日志。
 					if resolveCtx.Err() == nil {
 						log.Printf("Re-resolve error: %v", reErr)
@@ -311,7 +315,7 @@ func (service *tunnelService) Execute(args []string, r <-chan svc.ChangeRequest,
 	}
 }
 
-func checkAndReResolve(ctx context.Context, adapter *driver.Adapter, config *conf.Config, serviceStart time.Time) error {
+func checkAndReResolve(ctx context.Context, adapter *driver.Adapter, config *conf.Config, configMu *sync.Mutex, serviceStart time.Time) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -336,30 +340,58 @@ func checkAndReResolve(ctx context.Context, adapter *driver.Adapter, config *con
 	}
 
 	now := time.Now()
-	for peer := driverIface.FirstPeer(); peer != nil; peer = peer.NextPeer() {
+	// NextPeer() 永不返回 nil，必须按 PeerCount 收尾；否则会越界读 AllowedIPsCount 直接崩溃。
+	// 与 conf.FromDriverConfiguration 保持同一遍历方式。
+	var peer *driver.Peer
+	for n := uint32(0); n < driverIface.PeerCount; n++ {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if peer == nil {
+			peer = driverIface.FirstPeer()
+		} else {
+			peer = peer.NextPeer()
+		}
+		if peer == nil {
+			break
 		}
 
 		i, ok := peerIndexByKey[peer.PublicKey]
 		if !ok {
 			continue
 		}
-		if !config.Peers[i].Endpoint.NeedResolve() {
+
+		// Host/Port 会与 interfaceWatcher 并发访问，需加锁；RawHost 启动后只读。
+		configMu.Lock()
+		needResolve := config.Peers[i].Endpoint.NeedResolve()
+		endpointUnresolved := config.Peers[i].Endpoint.IsUnresolved()
+		oldHost, oldPort := config.Peers[i].Endpoint.Host, config.Peers[i].Endpoint.Port
+		rawHost := config.Peers[i].Endpoint.RawHost
+		configMu.Unlock()
+		if !needResolve {
 			continue
 		}
 
 		// LastHandshake is Windows FILETIME (100ns intervals since 1601-01-01 UTC)
 		var handshakeTime time.Time
 		if peer.LastHandshake != 0 {
-			handshakeTime = time.Unix(0, int64(peer.LastHandshake-116444736000000000)*100)
+			// 有符号减法：异常/过小的 FILETIME 得到 delta<=0，直接视为从未握手，
+			// 避免 uint64 下溢后再 *100 变成“百万小时前”。
+			const filetimeEpoch = 116444736000000000
+			delta := int64(peer.LastHandshake) - filetimeEpoch
+			if delta > 0 && delta <= (1<<63-1)/100 {
+				handshakeTime = time.Unix(0, delta*100)
+				// 明显不合理的时间戳视为无效，防止误触发重解析。
+				if handshakeTime.After(now.Add(time.Minute)) || handshakeTime.Before(now.Add(-24*time.Hour*365*20)) {
+					handshakeTime = time.Time{}
+				}
+			}
 		}
 
 		// 触发重解析:
 		// 1) 端点是 0.0.0.0/空（解析失败）——立即重试，不等握手超时
 		// 2) 曾握手但已超时
 		// 3) 从未握手且接口就绪后已超过超时（端点 IP 可能已失效）
-		endpointUnresolved := config.Peers[i].Endpoint.IsUnresolved()
 		var handshakeStale bool
 		if handshakeTime.IsZero() {
 			if !serviceStart.IsZero() {
@@ -373,16 +405,16 @@ func checkAndReResolve(ctx context.Context, adapter *driver.Adapter, config *con
 		}
 
 		if endpointUnresolved {
-			log.Printf("Peer[%d] endpoint is unresolved (%s), re-resolving", i, config.Peers[i].Endpoint.Host)
+			log.Printf("Peer[%d] endpoint is unresolved (%s), re-resolving", i, oldHost)
 		} else if handshakeTime.IsZero() {
 			log.Printf("Peer[%d] no handshake since start (%v), re-resolving", i, now.Sub(serviceStart).Round(time.Second))
 		} else {
 			log.Printf("Peer[%d] last handshake %v ago, exceeding timeout, re-resolving", i, now.Sub(handshakeTime).Round(time.Second))
 		}
 
-		oldHost, oldPort := config.Peers[i].Endpoint.Host, config.Peers[i].Endpoint.Port
-		// 解析失败时不会覆盖旧端点。
-		if reErr := config.ResolveSingleEndpointCtx(ctx, i); reErr != nil {
+		// DNS 期间不持锁，避免卡住 interfaceWatcher。
+		host, port, reErr := conf.ResolveEndpointFromRaw(ctx, rawHost, oldPort)
+		if reErr != nil {
 			log.Printf("Peer[%d] re-resolve failed (keep old %s:%d): %v", i, oldHost, oldPort, reErr)
 			continue
 		}
@@ -390,22 +422,27 @@ func checkAndReResolve(ctx context.Context, adapter *driver.Adapter, config *con
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if config.Peers[i].Endpoint.IsUnresolved() {
-			log.Printf("Peer[%d] re-resolve still unresolved, restoring %s:%d", i, oldHost, oldPort)
-			config.Peers[i].Endpoint.Host, config.Peers[i].Endpoint.Port = oldHost, oldPort
+
+		configMu.Lock()
+		if host == "" || host == "0.0.0.0" || host == "::" || host == "[::]" {
+			log.Printf("Peer[%d] re-resolve still unresolved, keep %s:%d", i, oldHost, oldPort)
+			configMu.Unlock()
 			continue
 		}
-
+		config.Peers[i].Endpoint.Host = host
+		config.Peers[i].Endpoint.Port = port
 		updateIface, updateSize := config.ToPeerEndpointUpdate(i)
+		configMu.Unlock()
+
 		if updateIface == nil {
 			continue
 		}
 		if setErr := adapter.SetConfiguration(updateIface, updateSize); setErr != nil {
 			log.Printf("Peer[%d] update endpoint failed: %v", i, setErr)
-		} else if config.Peers[i].Endpoint.Host == oldHost && config.Peers[i].Endpoint.Port == oldPort {
+		} else if host == oldHost && port == oldPort {
 			log.Printf("Peer[%d] endpoint re-applied %s:%d", i, oldHost, oldPort)
 		} else {
-			log.Printf("Peer[%d] endpoint updated %s:%d -> %s:%d", i, oldHost, oldPort, config.Peers[i].Endpoint.Host, config.Peers[i].Endpoint.Port)
+			log.Printf("Peer[%d] endpoint updated %s:%d -> %s:%d", i, oldHost, oldPort, host, port)
 		}
 	}
 	return nil
