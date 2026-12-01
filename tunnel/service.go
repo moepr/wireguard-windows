@@ -437,12 +437,18 @@ func checkAndReResolve(ctx context.Context, adapter *driver.Adapter, config *con
 		if updateIface == nil {
 			continue
 		}
+		// 把 driver 写入也纳入 configMu，避免与 interfaceWatcher 的全量配置重初始化交错覆盖。
+		configMu.Lock()
 		if setErr := adapter.SetConfiguration(updateIface, updateSize); setErr != nil {
+			configMu.Unlock()
 			log.Printf("Peer[%d] update endpoint failed: %v", i, setErr)
-		} else if host == oldHost && port == oldPort {
-			log.Printf("Peer[%d] endpoint re-applied %s:%d", i, oldHost, oldPort)
 		} else {
-			log.Printf("Peer[%d] endpoint updated %s:%d -> %s:%d", i, oldHost, oldPort, host, port)
+			configMu.Unlock()
+			if host == oldHost && port == oldPort {
+				log.Printf("Peer[%d] endpoint re-applied %s:%d", i, oldHost, oldPort)
+			} else {
+				log.Printf("Peer[%d] endpoint updated %s:%d -> %s:%d", i, oldHost, oldPort, host, port)
+			}
 		}
 	}
 	return nil

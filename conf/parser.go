@@ -391,7 +391,15 @@ func FromDriverConfiguration(interfaze *driver.Interface, existingConfig *Config
 		peer.TxBytes = Bytes(p.TxBytes)
 		peer.RxBytes = Bytes(p.RxBytes)
 		if p.LastHandshake != 0 {
-			peer.LastHandshakeTime = HandshakeTime((p.LastHandshake - 116444736000000000) * 100)
+			// FILETIME 是有符号时间的基准偏移；用 int64 转换避免 LastHandshake
+			// 异常偏小时 uint64 下溢成巨大值（UI 显示 "System clock wound backward"）。
+			const filetimeEpoch = uint64(116444736000000000)
+			if p.LastHandshake > filetimeEpoch {
+				delta := p.LastHandshake - filetimeEpoch
+				if delta <= uint64((1<<63-1)/100) {
+					peer.LastHandshakeTime = HandshakeTime(delta * 100)
+				}
+			}
 		}
 		var a *driver.AllowedIP
 		for j := uint32(0); j < p.AllowedIPsCount; j++ {

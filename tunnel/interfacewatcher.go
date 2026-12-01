@@ -116,15 +116,16 @@ func watchInterface() (*interfaceWatcher, error) {
 
 		if state, err := iw.adapter.AdapterState(); err == nil && state == driver.AdapterStateDown {
 			log.Println("Reinitializing adapter configuration")
-			// 与后台重解析共享 configMu，避免读到半更新的端点。
+			// 与后台重解析共享 configMu：生成全量配置 + 写入 driver 全程持锁，
+			// 避免与 service.go 的增量端点更新交错覆盖。
 			if iw.configMu != nil {
 				iw.configMu.Lock()
 			}
 			cfg, cfgSize := iw.conf.ToDriverConfiguration()
+			err = iw.adapter.SetConfiguration(cfg, cfgSize)
 			if iw.configMu != nil {
 				iw.configMu.Unlock()
 			}
-			err = iw.adapter.SetConfiguration(cfg, cfgSize)
 			if err != nil {
 				log.Println(fmt.Errorf("%v: %w", services.ErrorDeviceSetConfig, err))
 			}

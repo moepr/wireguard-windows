@@ -306,6 +306,19 @@ func resolveSrvCtx(ctx context.Context, name string, maxTries int) (string, uint
 	return "", 0, false
 }
 
+// expandTxtWildcard 把 TXT 主机名中第一个 '*' 替换为当前 Unix 秒级时间戳，
+// 每次重解析都用新名字，绕开 DNS 缓存。与 android 端 SrvTxtResolver.expandTxtWildcard 一致：
+// 支持 "*.txt.example.com"（→ "<ts>.txt.example.com"）和
+// "wg-*.txt.example.com"（→ "wg-<ts>.txt.example.com"）两种写法。
+// 无 '*' 时原样返回。
+func expandTxtWildcard(name string) string {
+	star := strings.IndexByte(name, '*')
+	if star < 0 {
+		return name
+	}
+	return name[:star] + strconv.FormatInt(time.Now().Unix(), 10) + name[star+1:]
+}
+
 func resolveTxtCtx(ctx context.Context, name string, maxTries int) (string, uint16, bool) {
 	if maxTries < 1 {
 		maxTries = 1
@@ -313,9 +326,8 @@ func resolveTxtCtx(ctx context.Context, name string, maxTries int) (string, uint
 	log.Printf("开始解析TXT记录:%s", name)
 
 	baseName := name
-	lookupName := name
-	if strings.HasPrefix(lookupName, "*.") {
-		lookupName = fmt.Sprintf("%d.%s", time.Now().Unix(), lookupName[2:])
+	lookupName := expandTxtWildcard(name)
+	if lookupName != name {
 		log.Printf("替换后域名:%s", lookupName)
 	}
 
@@ -327,10 +339,9 @@ func resolveTxtCtx(ctx context.Context, name string, maxTries int) (string, uint
 		}
 		if try > 0 {
 			log.Printf("TXT解析重试第%d次:%s", try, lookupName)
-			if strings.HasPrefix(baseName, "*.") {
-				lookupName = fmt.Sprintf("%d.%s", time.Now().Unix(), baseName[2:])
-				log.Printf("重试替换后域名:%s", lookupName)
-			}
+			// 每次重试都重新展开，确保用查询时刻的时间戳（绕开 DNS 缓存）。
+			lookupName = expandTxtWildcard(baseName)
+			log.Printf("重试替换后域名:%s", lookupName)
 			select {
 			case <-ctx.Done():
 				log.Printf("解析TXT记录取消:%v", ctx.Err())
