@@ -19,10 +19,7 @@ var encryptedFileSd unsafe.Pointer
 
 func randomFileName() string {
 	var randBytes [32]byte
-	_, err := rand.Read(randBytes[:])
-	if err != nil {
-		panic(err)
-	}
+	rand.Read(randBytes[:])
 	return hex.EncodeToString(randBytes[:]) + ".tmp"
 }
 
@@ -64,7 +61,11 @@ func writeLockedDownFile(destination string, overwrite bool, contents []byte) er
 		deleteIt()
 		return windows.ERROR_IO_INCOMPLETE
 	}
-	windows.FlushFileBuffers(handle)
+	err = windows.FlushFileBuffers(handle)
+	if err != nil {
+		deleteIt()
+		return err
+	}
 	fileRenameInfo := &struct {
 		replaceIfExists byte
 		rootDirectory   windows.Handle
